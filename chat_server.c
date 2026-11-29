@@ -1,34 +1,34 @@
 #include "chat_server.h"
 
-// Shared linked list of clients, and the reader-writer lock that guards it.
-// See: pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock
+// Linked list of connected clients + its rwlock.
+// Read lock if you're only looking, write lock if you change the list.
 ClientNode *client_list_head = NULL;
 pthread_rwlock_t client_list_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-// Shared circular buffer of the last HISTORY_SIZE broadcasts, and its lock.
-// A plain mutex is enough here: almost every access is a write (each say$).
-char history[HISTORY_SIZE][BUFFER_SIZE];
-int history_next = 0;       // slot where the next message goes
-int history_count = 0;      // how many slots are filled (max HISTORY_SIZE)
-pthread_mutex_t history_lock = PTHREAD_MUTEX_INITIALIZER;
+// All the chat rooms (each keeps its own history).
+// Just a mutex here since nearly every access writes (every say$ adds history).
+Room rooms[MAX_ROOMS];
+int room_count = 0;
+pthread_mutex_t rooms_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// How many clients are in the list (guarded by client_list_lock)
+// Protects the files in state/
+pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Number of clients in the list (protected by client_list_lock)
 int client_count = 0;
 
-// Shared min-heap of (last_active, client), and its lock.
-// Stored in a plain array: the children of heap[i] are heap[2i+1] and heap[2i+2].
+// Min-heap of who was active when, sorted by last_active.
+// It's just an array: children of heap[i] are heap[2i+1] and heap[2i+2].
 HeapEntry heap[MAX_CLIENTS];
 int heap_size = 0;
 pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Seconds of silence before we ping someone (set in main)
+// How long someone can be quiet before we ping them (main can override it)
 int inactivity_limit = INACTIVITY_LIMIT_SEC;
 
-// Splits "type$ content" into a request type and its content.
-// Example: "sayto$ Bob hi" -> returns REQ_SAYTO, content becomes "Bob hi"
+// Turns "sayto$ Bob hi" into REQ_SAYTO, and puts "Bob hi" into content
 enum RequestType parse_request(char request[], char content[])
 {
-    // Find the first '$' in the request
     char *dollar = strchr(request, '$');
     if (dollar == NULL)
     {
@@ -36,11 +36,10 @@ enum RequestType parse_request(char request[], char content[])
         return REQ_UNKNOWN;
     }
 
-    // Replace the '$' with an end-of-string marker.
-    // Now "request" on its own only reads up to there, e.g. "sayto"
+    // Cut the string at the '$' so request is just the type, e.g. "sayto"
     *dollar = '\0';
 
-    // The content starts right after the '$'. Skip any spaces.
+    // Content is whatever comes after the '$' (minus leading spaces)
     char *rest = dollar + 1;
     while (*rest == ' ')
         rest++;
@@ -62,26 +61,39 @@ enum RequestType parse_request(char request[], char content[])
         return REQ_DISCONN;
     if (strcmp(request, "kick") == 0)
         return REQ_KICK;
+    if (strcmp(request, "join") == 0)
+        return REQ_JOIN;
+    if (strcmp(request, "rooms") == 0)
+        return REQ_ROOMS;
     if (strcmp(request, "ret-ping") == 0)
         return REQ_RET_PING;
 
     return REQ_UNKNOWN;
 }
 
-// True if both addresses have the same IP and the same port
+// Same IP and same port = same client
 bool same_address(const struct sockaddr_in *a, const struct sockaddr_in *b)
 {
     return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
 }
 
-// A name must be one word (no spaces) and fit in MAX_NAME_LEN
+// Only letters, digits and '_' allowed. Names end up as file names in
+// state/, so we can't let things like '/' or '.' through.
 bool valid_name(const char name[])
 {
     int len = strlen(name);
-    return len > 0 && len < MAX_NAME_LEN && strchr(name, ' ') == NULL;
+    if (len == 0 || len >= MAX_NAME_LEN)
+        return false;
+
+    for (int i = 0; i < len; i++)
+    {
+        // cast needed, isalnum() can misbehave on negative chars
+        if (!isalnum((unsigned char)name[i]) && name[i] != '_')
+            return false;
+    }
+    return true;
 }
 
-// True if this client has muted the given name
 bool is_muted(ClientNode *client, const char name[])
 {
     for (int i = 0; i < client->muted_count; i++)
@@ -92,59 +104,282 @@ bool is_muted(ClientNode *client, const char name[])
     return false;
 }
 
-// Every message the server sends goes through here
+// strcat but won't overflow a BUFFER_SIZE buffer
+void append(char buffer[], const char text[])
+{
+    strncat(buffer, text, BUFFER_SIZE - strlen(buffer) - 1);
+}
+
+// Use this for every message we send out (+1 so the '\0' goes too)
 void send_to_client(int sd, struct sockaddr_in *address, char message[])
 {
     udp_socket_write(sd, address, message, strlen(message) + 1);
 }
 
-// Saves a broadcast message, overwriting the oldest one when full
-void add_to_history(const char message[])
+// ---------- Chat rooms and history ----------
+
+// NULL if no such room. Hold rooms_lock before calling.
+Room *find_room(const char name[])
 {
-    pthread_mutex_lock(&history_lock);
-
-    strcpy(history[history_next], message);
-    history_next = (history_next + 1) % HISTORY_SIZE;   // wrap back to 0 after the last slot
-    if (history_count < HISTORY_SIZE)
-        history_count++;
-
-    pthread_mutex_unlock(&history_lock);
+    for (int i = 0; i < room_count; i++)
+    {
+        if (strcmp(rooms[i].name, name) == 0)
+            return &rooms[i];
+    }
+    return NULL;
 }
 
-// Sends the saved messages to one client, oldest first
-void send_history(int sd, struct sockaddr_in *address)
+// Creates the room if it isn't there yet.
+// Returns false only when we've hit MAX_ROOMS.
+bool open_room(const char name[])
 {
-    pthread_mutex_lock(&history_lock);
+    pthread_mutex_lock(&rooms_lock);
 
-    if (history_count > 0)
+    bool ok = true;
+    if (find_room(name) == NULL)
     {
-        // If the buffer isn't full yet, the oldest message is in slot 0.
-        // If it is full, the oldest is the one we'd overwrite next.
+        if (room_count == MAX_ROOMS)
+        {
+            ok = false;
+        }
+        else
+        {
+            Room *room = &rooms[room_count];
+            strcpy(room->name, name);
+            room->history_next = 0;
+            room->history_count = 0;
+            room_count++;
+        }
+    }
+
+    pthread_mutex_unlock(&rooms_lock);
+    return ok;
+}
+
+// Circular buffer: once all 15 slots are used, the oldest gets overwritten
+void add_to_history(const char room_name[], const char message[])
+{
+    pthread_mutex_lock(&rooms_lock);
+
+    Room *room = find_room(room_name);
+    if (room != NULL)
+    {
+        strcpy(room->history[room->history_next], message);
+        room->history_next = (room->history_next + 1) % HISTORY_SIZE;   // wraps around to 0
+        if (room->history_count < HISTORY_SIZE)
+            room->history_count++;
+    }
+
+    pthread_mutex_unlock(&rooms_lock);
+}
+
+// Sends the room's history to one person, oldest message first
+void send_history(int sd, struct sockaddr_in *address, const char room_name[])
+{
+    pthread_mutex_lock(&rooms_lock);
+
+    Room *room = find_room(room_name);
+    if (room != NULL && room->history_count > 0)
+    {
+        // Not full yet -> oldest is slot 0.
+        // Full -> oldest is the slot we'd write to next.
         int oldest;
-        if (history_count < HISTORY_SIZE)
+        if (room->history_count < HISTORY_SIZE)
             oldest = 0;
         else
-            oldest = history_next;
+            oldest = room->history_next;
 
         char header[BUFFER_SIZE];
-        snprintf(header, BUFFER_SIZE, "--- Last %d messages ---", history_count);
+        snprintf(header, BUFFER_SIZE, "--- Last %d messages in %s ---", room->history_count, room->name);
         send_to_client(sd, address, header);
 
-        for (int i = 0; i < history_count; i++)
+        for (int i = 0; i < room->history_count; i++)
         {
             int slot = (oldest + i) % HISTORY_SIZE;
-            send_to_client(sd, address, history[slot]);
+            send_to_client(sd, address, room->history[slot]);
         }
 
         send_to_client(sd, address, "--- End of history ---");
     }
 
-    pthread_mutex_unlock(&history_lock);
+    pthread_mutex_unlock(&rooms_lock);
+}
+
+// ---------- Saved user state (reconnection) ----------
+
+// e.g. "state/Alice.settings"
+void settings_path(char path[], const char name[])
+{
+    snprintf(path, FILE_PATH_LEN, "%s/%s.settings", STATE_DIR, name);
+}
+
+// e.g. "state/Alice.messages"
+void messages_path(char path[], const char name[])
+{
+    snprintf(path, FILE_PATH_LEN, "%s/%s.messages", STATE_DIR, name);
+}
+
+// fgets keeps the '\n', this chops it off
+void remove_newline(char line[])
+{
+    int len = strlen(line);
+    if (len > 0 && line[len - 1] == '\n')
+        line[len - 1] = '\0';
+}
+
+// If they have a settings file, they've been here before
+bool user_known(const char name[])
+{
+    char path[FILE_PATH_LEN];
+    settings_path(path, name);
+
+    pthread_mutex_lock(&state_lock);
+    FILE *f = fopen(path, "r");     // NULL if the file isn't there
+    bool known = (f != NULL);
+    if (f != NULL)
+        fclose(f);
+    pthread_mutex_unlock(&state_lock);
+
+    return known;
+}
+
+// Saves room + mute list. Called from remove_client, so every way of
+// leaving (disconn, kick, inactive) gets saved.
+// Hold client_list_lock before calling.
+void save_state(ClientNode *client)
+{
+    char path[FILE_PATH_LEN];
+    settings_path(path, client->name);
+
+    pthread_mutex_lock(&state_lock);
+
+    FILE *f = fopen(path, "w");     // overwrite, the file should match what they have now
+    if (f != NULL)
+    {
+        fprintf(f, "room %s\n", client->room);
+        for (int i = 0; i < client->muted_count; i++)
+            fprintf(f, "mute %s\n", client->muted[i]);
+        fclose(f);
+    }
+
+    pthread_mutex_unlock(&state_lock);
+}
+
+// Loads room + mute list back in. Returns false for first-timers.
+// Hold client_list_lock before calling.
+bool load_state(ClientNode *client)
+{
+    char path[FILE_PATH_LEN];
+    settings_path(path, client->name);
+
+    pthread_mutex_lock(&state_lock);
+
+    FILE *f = fopen(path, "r");
+    bool found = (f != NULL);
+    if (f != NULL)
+    {
+        char line[BUFFER_SIZE];
+
+        while (fgets(line, BUFFER_SIZE, f) != NULL)
+        {
+            remove_newline(line);
+
+            // line + 5 = skip past "room " / "mute "
+            if (strncmp(line, "room ", 5) == 0)
+            {
+                snprintf(client->room, MAX_NAME_LEN, "%s", line + 5);
+            }
+            else if (strncmp(line, "mute ", 5) == 0 && client->muted_count < MAX_MUTED)
+            {
+                snprintf(client->muted[client->muted_count], MAX_NAME_LEN, "%s", line + 5);
+                client->muted_count++;
+            }
+        }
+        fclose(f);
+    }
+
+    pthread_mutex_unlock(&state_lock);
+    return found;
+}
+
+// Appends one private message to their messages file
+void save_private_message(const char name[], const char message[])
+{
+    char path[FILE_PATH_LEN];
+    messages_path(path, name);
+
+    pthread_mutex_lock(&state_lock);
+
+    FILE *f = fopen(path, "a");     // append, keep the old ones
+    if (f != NULL)
+    {
+        fprintf(f, "%s\n", message);
+        fclose(f);
+    }
+
+    pthread_mutex_unlock(&state_lock);
+}
+
+// Replays their saved private messages. Muted senders are filtered out
+// here instead of when saving, so muting someone later still hides them.
+// Hold client_list_lock before calling.
+void send_private_messages(int sd, struct sockaddr_in *address, ClientNode *client)
+{
+    char path[FILE_PATH_LEN];
+    messages_path(path, client->name);
+
+    pthread_mutex_lock(&state_lock);
+
+    FILE *f = fopen(path, "r");
+    if (f != NULL)
+    {
+        send_to_client(sd, address, "--- Your private messages ---");
+
+        char line[BUFFER_SIZE];
+        while (fgets(line, BUFFER_SIZE, f) != NULL)
+        {
+            remove_newline(line);
+
+            // Lines are "Bob: hi" - grab the name before the ':'
+            // (cut a copy so line stays whole for sending)
+            char sender[MAX_NAME_LEN];
+            snprintf(sender, MAX_NAME_LEN, "%s", line);
+            char *colon = strchr(sender, ':');
+            if (colon != NULL)
+                *colon = '\0';
+
+            if (!is_muted(client, sender))
+                send_to_client(sd, address, line);
+        }
+        fclose(f);
+
+        send_to_client(sd, address, "--- End of private messages ---");
+    }
+
+    pthread_mutex_unlock(&state_lock);
+}
+
+// For rename$: move their saved files over to the new name
+void rename_state(const char old_name[], const char new_name[])
+{
+    char old_path[FILE_PATH_LEN], new_path[FILE_PATH_LEN];
+
+    pthread_mutex_lock(&state_lock);
+
+    settings_path(old_path, old_name);
+    settings_path(new_path, new_name);
+    rename(old_path, new_path);     // fine if the file doesn't exist, it just fails
+
+    messages_path(old_path, old_name);
+    messages_path(new_path, new_name);
+    rename(old_path, new_path);
+
+    pthread_mutex_unlock(&state_lock);
 }
 
 // ---------- Activity min-heap ----------
-// The helpers below (heap_swap, sift_up, sift_down, heap_find)
-// expect the caller to already hold heap_lock.
+// heap_swap, sift_up, sift_down and heap_find don't lock,
+// so hold heap_lock before calling them.
 
 void heap_swap(int a, int b)
 {
@@ -153,7 +388,7 @@ void heap_swap(int a, int b)
     heap[b] = temp;
 }
 
-// Move entry i up while it is smaller than its parent
+// Bubble up while smaller than the parent
 void sift_up(int i)
 {
     while (i > 0)
@@ -166,7 +401,7 @@ void sift_up(int i)
     }
 }
 
-// Move entry i down while it is bigger than one of its children
+// Push down while bigger than a child (swap with the smaller child)
 void sift_down(int i)
 {
     while (1)
@@ -181,13 +416,13 @@ void sift_down(int i)
             smallest = right;
 
         if (smallest == i)
-            break;      // both children are bigger: it's in the right place
+            break;      // in the right spot already
         heap_swap(i, smallest);
         i = smallest;
     }
 }
 
-// Returns where this client is in the heap, or -1 if they're not in it
+// Index in the heap, or -1. Just a linear search, fine for 100 clients.
 int heap_find(const struct sockaddr_in *address)
 {
     for (int i = 0; i < heap_size; i++)
@@ -198,7 +433,7 @@ int heap_find(const struct sockaddr_in *address)
     return -1;
 }
 
-// A new client joined: add them with "active right now"
+// New client, counts as active right now
 void heap_insert(const struct sockaddr_in *address)
 {
     pthread_mutex_lock(&heap_lock);
@@ -217,7 +452,6 @@ void heap_insert(const struct sockaddr_in *address)
     pthread_mutex_unlock(&heap_lock);
 }
 
-// A client left: take them out of the heap
 void heap_remove(const struct sockaddr_in *address)
 {
     pthread_mutex_lock(&heap_lock);
@@ -225,7 +459,7 @@ void heap_remove(const struct sockaddr_in *address)
     int i = heap_find(address);
     if (i != -1)
     {
-        // Fill the gap with the last entry, then put that one in its right place
+        // Move the last entry into the hole, then fix its position
         heap_size--;
         if (i != heap_size)
         {
@@ -238,7 +472,7 @@ void heap_remove(const struct sockaddr_in *address)
     pthread_mutex_unlock(&heap_lock);
 }
 
-// A client sent something: they are active now
+// They sent something, so reset their timer
 void heap_touch(const struct sockaddr_in *address)
 {
     pthread_mutex_lock(&heap_lock);
@@ -248,13 +482,13 @@ void heap_touch(const struct sockaddr_in *address)
     {
         heap[i].last_active = time(NULL);
         heap[i].pinged = false;
-        sift_down(i);   // their time got bigger, so they can only move down
+        sift_down(i);   // time only went up, so it can only move down
     }
 
     pthread_mutex_unlock(&heap_lock);
 }
 
-// Removes a client who didn't answer our ping, and tells everyone
+// Kicks out someone who never answered the ping and lets everyone know
 void remove_inactive_client(int sd, struct sockaddr_in *address)
 {
     pthread_rwlock_wrlock(&client_list_lock);
@@ -280,10 +514,10 @@ void remove_inactive_client(int sd, struct sockaddr_in *address)
     pthread_rwlock_unlock(&client_list_lock);
 }
 
-// Background thread: once a second, checks the least recently active client
+// Runs in the background, checks heap[0] (the quietest person) every second
 void *monitor_thread(void *arg)
 {
-    int sd = *(int *)arg;   // the server socket, passed in from main
+    int sd = *(int *)arg;
 
     while (1)
     {
@@ -297,19 +531,19 @@ void *monitor_thread(void *arg)
 
         if (heap_size > 0)
         {
-            HeapEntry *top = &heap[0];      // the one who's been quiet the longest
+            HeapEntry *top = &heap[0];
 
             if (!top->pinged && now - top->last_active >= inactivity_limit)
             {
-                // Quiet for too long: check if they're still there
+                // Been quiet too long, see if they're still around
                 send_to_client(sd, &top->address, "ping$");
                 top->pinged = true;
                 top->ping_time = now;
             }
             else if (top->pinged && now - top->ping_time >= PING_TIMEOUT_SEC)
             {
-                // No ret-ping$ in time. Copy their address and remove them
-                // AFTER unlocking the heap (lock order rule, see chat_server.h)
+                // No ret-ping$ back. Don't remove them here - we're holding
+                // heap_lock and removing needs client_list_lock (lock order!)
                 address = top->address;
                 remove_them = true;
             }
@@ -325,9 +559,8 @@ void *monitor_thread(void *arg)
 }
 
 // ---------- Client list ----------
+// None of these lock, the caller needs client_list_lock.
 
-// Looks up a client by chat name (used by sayto$, mute$, kick$, ...)
-// Caller must hold client_list_lock.
 ClientNode *find_client_by_name(const char name[])
 {
     ClientNode *current = client_list_head;
@@ -340,8 +573,7 @@ ClientNode *find_client_by_name(const char name[])
     return NULL;
 }
 
-// Looks up a client by IP + port (who sent this request?)
-// Caller must hold client_list_lock.
+// Who sent this? (look up by IP + port)
 ClientNode *find_client_by_address(const struct sockaddr_in *address)
 {
     ClientNode *current = client_list_head;
@@ -354,41 +586,56 @@ ClientNode *find_client_by_address(const struct sockaddr_in *address)
     return NULL;
 }
 
-// Takes a client out of the list and frees it.
-// Caller must hold client_list_lock as a WRITER.
+// Unlinks the client, saves their state and frees them.
+// Needs the WRITE lock.
 void remove_client(ClientNode *client)
 {
     if (client_list_head == client)
     {
-        // It's the first box: the list now starts at the second one
         client_list_head = client->next;
     }
     else
     {
-        // Find the box just before it, and make that one skip over it
+        // Find the node before it and point it past this one
         ClientNode *prev = client_list_head;
         while (prev->next != client)
             prev = prev->next;
         prev->next = client->next;
     }
 
+    // Has to happen before free(), the data is gone after that
+    save_state(client);
+
     heap_remove(&client->address);
     client_count--;
     free(client);
 }
 
-// conn$ client_name  (WRITER: adds to the list)
+void send_to_room(int sd, const char room[], char message[])
+{
+    ClientNode *current = client_list_head;
+    while (current != NULL)
+    {
+        if (strcmp(current->room, room) == 0)
+            send_to_client(sd, &current->address, message);
+        current = current->next;
+    }
+}
+
+// conn$ name  (write lock, adds to the list)
 void *handle_conn(void *arg)
 {
     RequestArgs *args = arg;
     char reply[BUFFER_SIZE];
     bool connected = false;
+    char room[MAX_NAME_LEN];    // copy of their room so we can use it after unlocking
 
     pthread_rwlock_wrlock(&client_list_lock);
 
     if (!valid_name(args->content))
     {
-        snprintf(reply, BUFFER_SIZE, "Name must be one word, up to %d characters: conn$ your_name",
+        snprintf(reply, BUFFER_SIZE,
+                 "Name can only use letters, numbers and _ (up to %d characters): conn$ your_name",
                  MAX_NAME_LEN - 1);
     }
     else if (find_client_by_address(&args->client_address) != NULL)
@@ -405,18 +652,38 @@ void *handle_conn(void *arg)
     }
     else
     {
-        // Make a new box and put it at the front of the list
+        // New node goes at the front of the list
         ClientNode *node = malloc(sizeof(ClientNode));
         strcpy(node->name, args->content);
         node->address = args->client_address;
         node->muted_count = 0;
+        strcpy(node->room, DEFAULT_ROOM);
+
+        // Returning user? Bring back their old room and mutes.
+        // Their room might be gone after a server restart, so open it again
+        // (and fall back to the lobby if we're out of rooms).
+        bool returning = load_state(node);
+        if (!open_room(node->room))
+            strcpy(node->room, DEFAULT_ROOM);
+
         node->next = client_list_head;
         client_list_head = node;
         client_count++;
         heap_insert(&node->address);
 
-        printf("%s connected (port %d)\n", node->name, ntohs(node->address.sin_port));
-        snprintf(reply, BUFFER_SIZE, "Hi %s, you have successfully connected to the chat", node->name);
+        if (returning)
+        {
+            printf("%s reconnected (port %d)\n", node->name, ntohs(node->address.sin_port));
+            snprintf(reply, BUFFER_SIZE,
+                     "Welcome back %s, you have successfully connected to the chat\nYou are in room %s",
+                     node->name, node->room);
+        }
+        else
+        {
+            printf("%s connected (port %d)\n", node->name, ntohs(node->address.sin_port));
+            snprintf(reply, BUFFER_SIZE, "Hi %s, you have successfully connected to the chat", node->name);
+        }
+        strcpy(room, node->room);
         connected = true;
     }
 
@@ -424,15 +691,24 @@ void *handle_conn(void *arg)
 
     send_to_client(args->sd, &args->client_address, reply);
 
-    // Help the new person catch up on the conversation
     if (connected)
-        send_history(args->sd, &args->client_address);
+    {
+        send_history(args->sd, &args->client_address, room);
+
+        // Private messages need their mute list, so lock again and look them
+        // up again. Don't reuse node, they could've left and been freed by now.
+        pthread_rwlock_rdlock(&client_list_lock);
+        ClientNode *me = find_client_by_address(&args->client_address);
+        if (me != NULL)
+            send_private_messages(args->sd, &args->client_address, me);
+        pthread_rwlock_unlock(&client_list_lock);
+    }
 
     free(args);
     return NULL;
 }
 
-// say$ msg  (READER: only walks the list)
+// say$ msg  (read lock)
 void *handle_say(void *arg)
 {
     RequestArgs *args = arg;
@@ -448,14 +724,14 @@ void *handle_say(void *arg)
     {
         char message[BUFFER_SIZE];
         snprintf(message, BUFFER_SIZE, "%s: %s", sender->name, args->content);
-        add_to_history(message);
+        add_to_history(sender->room, message);
 
-        // Send it to everyone in the list (the sender too, so they see it in their chat),
-        // except people who have muted the sender
+        // Everyone in the same room gets it (sender included, so it shows
+        // up in their own chat), unless they've muted the sender
         ClientNode *current = client_list_head;
         while (current != NULL)
         {
-            if (!is_muted(current, sender->name))
+            if (strcmp(current->room, sender->room) == 0 && !is_muted(current, sender->name))
                 send_to_client(args->sd, &current->address, message);
             current = current->next;
         }
@@ -467,12 +743,12 @@ void *handle_say(void *arg)
     return NULL;
 }
 
-// sayto$ recipient_name msg  (READER: only looks things up)
+// sayto$ name msg  (read lock)
 void *handle_sayto(void *arg)
 {
     RequestArgs *args = arg;
 
-    // Split "Bob How are you?" at the first space
+    // "Bob How are you?" -> split at the first space
     char *message = strchr(args->content, ' ');
     if (message == NULL)
     {
@@ -480,11 +756,12 @@ void *handle_sayto(void *arg)
         free(args);
         return NULL;
     }
-    *message = '\0';    // args->content is now just "Bob"
-    message++;          // message now points at "How are you?"
+    *message = '\0';    // content is now just "Bob"
+    message++;          // and message is "How are you?"
     char *recipient_name = args->content;
 
     char reply[BUFFER_SIZE];
+    char private_message[BUFFER_SIZE];
 
     pthread_rwlock_rdlock(&client_list_lock);
 
@@ -495,21 +772,30 @@ void *handle_sayto(void *arg)
     {
         strcpy(reply, NOT_CONNECTED_MSG);
     }
+    else if (recipient == NULL && user_known(recipient_name))
+    {
+        // Offline but we know them - save it, they'll see it when they're back
+        snprintf(private_message, BUFFER_SIZE, "%s: %s", sender->name, message);
+        save_private_message(recipient_name, private_message);
+        snprintf(reply, BUFFER_SIZE, "%s is offline, they will get your message when they are back",
+                 recipient_name);
+    }
     else if (recipient == NULL)
     {
         snprintf(reply, BUFFER_SIZE, "No user named %s", recipient_name);
     }
     else
     {
-        // Only deliver if the recipient hasn't muted the sender
+        // Skip it if they've muted the sender. Otherwise send it and also
+        // save it so it's in their history next time.
         if (!is_muted(recipient, sender->name))
         {
-            char private_message[BUFFER_SIZE];
             snprintf(private_message, BUFFER_SIZE, "%s: %s", sender->name, message);
             send_to_client(args->sd, &recipient->address, private_message);
+            save_private_message(recipient->name, private_message);
         }
 
-        // Show the sender a copy so they know it was sent
+        // Echo back to the sender so they can see it went through
         snprintf(reply, BUFFER_SIZE, "[to %s] %s", recipient->name, message);
     }
 
@@ -520,11 +806,11 @@ void *handle_sayto(void *arg)
     return NULL;
 }
 
-// mute$ client_name  (WRITER: changes the requester's muted list)
+// mute$ name  (write lock, edits the requester's mute list)
 void *handle_mute(void *arg)
 {
     RequestArgs *args = arg;
-    char reply[BUFFER_SIZE] = "";   // stays empty if all goes well (no reply needed)
+    char reply[BUFFER_SIZE] = "";   // empty = nothing to send back
 
     pthread_rwlock_wrlock(&client_list_lock);
 
@@ -540,7 +826,7 @@ void *handle_mute(void *arg)
     }
     else if (is_muted(client, args->content))
     {
-        // Already muted: nothing to do
+        // already muted, nothing to do
     }
     else if (client->muted_count == MAX_MUTED)
     {
@@ -548,7 +834,6 @@ void *handle_mute(void *arg)
     }
     else
     {
-        // Add the name to the next free slot
         strcpy(client->muted[client->muted_count], args->content);
         client->muted_count++;
     }
@@ -561,7 +846,7 @@ void *handle_mute(void *arg)
     return NULL;
 }
 
-// unmute$ client_name  (WRITER: changes the requester's muted list)
+// unmute$ name  (write lock)
 void *handle_unmute(void *arg)
 {
     RequestArgs *args = arg;
@@ -581,9 +866,9 @@ void *handle_unmute(void *arg)
         {
             if (strcmp(client->muted[i], args->content) == 0)
             {
-                // Move the last name into this slot, then shrink the list by one.
-                // (Skip the copy if it IS the last one: copying a string
-                // onto itself is not allowed and crashes on macOS)
+                // Move the last name into this slot and shrink by one.
+                // Don't strcpy if it's already the last one - copying onto
+                // itself is undefined and actually crashed on macOS.
                 int last = client->muted_count - 1;
                 if (i != last)
                     strcpy(client->muted[i], client->muted[last]);
@@ -601,7 +886,7 @@ void *handle_unmute(void *arg)
     return NULL;
 }
 
-// rename$ new_name  (WRITER: changes a name in the list)
+// rename$ new_name  (write lock)
 void *handle_rename(void *arg)
 {
     RequestArgs *args = arg;
@@ -617,10 +902,13 @@ void *handle_rename(void *arg)
     }
     else if (!valid_name(args->content))
     {
-        snprintf(reply, BUFFER_SIZE, "Name must be one word, up to %d characters", MAX_NAME_LEN - 1);
+        snprintf(reply, BUFFER_SIZE, "Name can only use letters, numbers and _ (up to %d characters)",
+                 MAX_NAME_LEN - 1);
     }
-    else if (find_client_by_name(args->content) != NULL)
+    else if (find_client_by_name(args->content) != NULL || user_known(args->content))
     {
+        // Offline users' names count as taken too, otherwise you could
+        // rename to Bob and get all of Bob's saved stuff
         snprintf(reply, BUFFER_SIZE, "The name %s is already taken, try another one", args->content);
     }
     else
@@ -629,7 +917,9 @@ void *handle_rename(void *arg)
         strcpy(old_name, client->name);
         strcpy(client->name, args->content);
 
-        // Anyone who muted the old name should still have this person muted
+        rename_state(old_name, client->name);
+
+        // Update everyone's mute lists so they still have this person muted
         ClientNode *current = client_list_head;
         while (current != NULL)
         {
@@ -652,7 +942,7 @@ void *handle_rename(void *arg)
     return NULL;
 }
 
-// disconn$  (WRITER: removes from the list)
+// disconn$  (write lock)
 void *handle_disconn(void *arg)
 {
     RequestArgs *args = arg;
@@ -668,14 +958,13 @@ void *handle_disconn(void *arg)
 
     pthread_rwlock_unlock(&client_list_lock);
 
-    // Say bye even if they weren't connected, so their client can close
+    // Always send bye, even if they weren't connected, so their client exits
     send_to_client(args->sd, &args->client_address, DISCONNECT_MSG);
     free(args);
     return NULL;
 }
 
-// kick$ client_name  (WRITER: removes from the list)
-// Admin only: the sender's port must be ADMIN_PORT
+// kick$ name  (write lock). Admin only, i.e. sender is on ADMIN_PORT.
 void *handle_kick(void *arg)
 {
     RequestArgs *args = arg;
@@ -695,7 +984,7 @@ void *handle_kick(void *arg)
     }
     else
     {
-        // Tell them first, while we still have their address
+        // Tell them before remove_client frees their address
         send_to_client(args->sd, &target->address, KICKED_MSG);
         printf("%s was kicked\n", target->name);
 
@@ -703,7 +992,6 @@ void *handle_kick(void *arg)
         snprintf(notice, BUFFER_SIZE, "%s has been removed from the chat", target->name);
         remove_client(target);
 
-        // Let everyone who is left know
         ClientNode *current = client_list_head;
         while (current != NULL)
         {
@@ -720,59 +1008,161 @@ void *handle_kick(void *arg)
     return NULL;
 }
 
-int main(int argc, char *argv[])
+// join$ room  (write lock, changes their room)
+void *handle_join(void *arg)
 {
-    // Print straight away instead of saving output up
-    // (otherwise output can go missing when it's sent to a file)
-    setbuf(stdout, NULL);
+    RequestArgs *args = arg;
+    char reply[BUFFER_SIZE];
+    char new_room[MAX_NAME_LEN] = "";   // stays empty if the join fails
 
-    // Open a UDP socket on SERVER_PORT (12000), on all of this machine's IPs
-    int sd = udp_socket_open(SERVER_PORT);
-    assert(sd > -1);
+    pthread_rwlock_wrlock(&client_list_lock);
 
-    // set pinging time instead of 5 minutes for easier testing
-    if (argc > 1)
-        inactivity_limit = atoi(argv[1]);
+    ClientNode *client = find_client_by_address(&args->client_address);
 
-    printf("Server is listening on port %d\n", SERVER_PORT);
-    printf("Inactive clients are pinged after %d seconds\n", inactivity_limit);
+    if (client == NULL)
+    {
+        strcpy(reply, NOT_CONNECTED_MSG);
+    }
+    else if (!valid_name(args->content))
+    {
+        snprintf(reply, BUFFER_SIZE, "Room name can only use letters, numbers and _ (up to %d characters)",
+                 MAX_NAME_LEN - 1);
+    }
+    else if (strcmp(client->room, args->content) == 0)
+    {
+        snprintf(reply, BUFFER_SIZE, "You are already in room %s", client->room);
+    }
+    else if (!open_room(args->content))
+    {
+        snprintf(reply, BUFFER_SIZE, "Sorry, no more rooms can be created (max %d)", MAX_ROOMS);
+    }
+    else
+    {
+        char notice[BUFFER_SIZE];
 
-    // Start the thread that watches for inactive clients
-    pthread_t monitor;
-    pthread_create(&monitor, NULL, monitor_thread, &sd);
-    pthread_detach(monitor);
+        // The order here matters: announce to the new room BEFORE moving
+        // them, and to the old room AFTER, so they don't see either notice
+        snprintf(notice, BUFFER_SIZE, "%s joined the room", client->name);
+        send_to_room(args->sd, args->content, notice);
+
+        char old_room[MAX_NAME_LEN];
+        strcpy(old_room, client->room);
+        strcpy(client->room, args->content);
+
+        snprintf(notice, BUFFER_SIZE, "%s left the room", client->name);
+        send_to_room(args->sd, old_room, notice);
+
+        printf("%s moved from %s to %s\n", client->name, old_room, client->room);
+        snprintf(reply, BUFFER_SIZE, "You joined room %s", client->room);
+        strcpy(new_room, client->room);
+    }
+
+    pthread_rwlock_unlock(&client_list_lock);
+
+    send_to_client(args->sd, &args->client_address, reply);
+
+    // Catch them up on the new room
+    if (strlen(new_room) > 0)
+        send_history(args->sd, &args->client_address, new_room);
+
+    free(args);
+    return NULL;
+}
+
+// rooms$  (read lock)
+// Lists rooms that have people in them, like:
+//   lobby: Alice Eve
+//   games: Bob
+void *handle_rooms(void *arg)
+{
+    RequestArgs *args = arg;
+    char reply[BUFFER_SIZE];
+
+    pthread_rwlock_rdlock(&client_list_lock);
+
+    ClientNode *me = find_client_by_address(&args->client_address);
+
+    if (me == NULL)
+    {
+        strcpy(reply, NOT_CONNECTED_MSG);
+    }
+    else
+    {
+        snprintf(reply, BUFFER_SIZE, "You are in %s. Rooms:", me->room);
+
+        ClientNode *a = client_list_head;
+        while (a != NULL)
+        {
+            // Skip a's room if someone earlier in the list already had it,
+            // so each room only gets printed once
+            bool seen_before = false;
+            for (ClientNode *b = client_list_head; b != a; b = b->next)
+            {
+                if (strcmp(b->room, a->room) == 0)
+                    seen_before = true;
+            }
+
+            if (!seen_before)
+            {
+                append(reply, "\n  ");
+                append(reply, a->room);
+                append(reply, ":");
+                for (ClientNode *b = a; b != NULL; b = b->next)
+                {
+                    if (strcmp(b->room, a->room) == 0)
+                    {
+                        append(reply, " ");
+                        append(reply, b->name);
+                    }
+                }
+            }
+            a = a->next;
+        }
+    }
+
+    pthread_rwlock_unlock(&client_list_lock);
+
+    send_to_client(args->sd, &args->client_address, reply);
+    free(args);
+    return NULL;
+}
+
+// Receives every request and hands it off to a new handler thread
+void *listener_thread(void *arg)
+{
+    int sd = *(int *)arg;
 
     while (1)
     {
         char client_request[BUFFER_SIZE];
         struct sockaddr_in client_address;
 
-        // Blocks until a packet arrives; fills in who sent it.
-        // We read at most BUFFER_SIZE - 1 bytes to leave room for the '\0'
+        // Waits here until something arrives.
+        // BUFFER_SIZE - 1 leaves space to add the '\0' ourselves.
         int rc = udp_socket_read(sd, &client_address, client_request, BUFFER_SIZE - 1);
         if (rc <= 0)
             continue;
         client_request[rc] = '\0';
 
-        // Give this request its own box of data, so the next
-        // loop iteration can't overwrite it while the thread uses it
+        // Each request gets its own malloc'd copy, otherwise the next loop
+        // would overwrite it while the handler thread is still using it.
+        // The handler frees it when done.
         RequestArgs *args = malloc(sizeof(RequestArgs));
         args->sd = sd;
         args->client_address = client_address;
 
         enum RequestType type = parse_request(client_request, args->content);
 
-        // Any message counts as activity (does nothing if they're not connected)
+        // Anything they send counts as activity (no-op if not connected)
         heap_touch(&client_address);
 
-        // ret-ping$ only exists to show activity, which we just recorded
+        // ret-ping$ is only there to reset the timer, which we just did
         if (type == REQ_RET_PING)
         {
             free(args);
             continue;
         }
 
-        // Pick which function the new thread should run
         void *(*handler)(void *) = NULL;
         switch (type)
         {
@@ -800,6 +1190,12 @@ int main(int argc, char *argv[])
         case REQ_KICK:
             handler = handle_kick;
             break;
+        case REQ_JOIN:
+            handler = handle_join;
+            break;
+        case REQ_ROOMS:
+            handler = handle_rooms;
+            break;
         default:
             break;
         }
@@ -812,12 +1208,41 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        // Start the thread, then detach it: we won't wait for it to finish,
-        // the system cleans it up by itself when it's done
+        // Detached because we never join these, they clean up on their own
         pthread_t tid;
         pthread_create(&tid, NULL, handler, args);
         pthread_detach(tid);
     }
+
+    return NULL;
+}
+
+int main(int argc, char *argv[])
+{
+    // No stdout buffering, otherwise logs go missing when redirected to a file
+    setbuf(stdout, NULL);
+
+    int sd = udp_socket_open(SERVER_PORT);
+    assert(sd > -1);
+
+    // set pinging time instead of 5 minutes for easier testing
+    if (argc > 1)
+        inactivity_limit = atoi(argv[1]);
+
+    open_room(DEFAULT_ROOM);
+
+    // Fails if the folder's already there, which is fine
+    mkdir(STATE_DIR, 0755);
+
+    printf("Server is listening on port %d\n", SERVER_PORT);
+    printf("Inactive clients are pinged after %d seconds\n", inactivity_limit);
+
+    pthread_t monitor, listener;
+    pthread_create(&monitor, NULL, monitor_thread, &sd);
+    pthread_create(&listener, NULL, listener_thread, &sd);
+
+    // Listener never returns, so this keeps main (and the server) running
+    pthread_join(listener, NULL);
 
     return 0;
 }

@@ -58,3 +58,4 @@ dkms.conf
 chat_server
 chat_client
 iChat*.txt
+state/

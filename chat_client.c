@@ -1,18 +1,17 @@
 #include "chat_client.h"
 
-// Adds one line to the end of the chat file.
-// Watch it live in another terminal with: tail -f iChat_<port>.txt
+// Appends a line to the chat file. Open it in another terminal with
+// tail -f iChat_<port>.txt to watch the chat live.
 void show_message(const char log_file[], const char message[])
 {
-    FILE *f = fopen(log_file, "a");     // "a" = append to the end
+    FILE *f = fopen(log_file, "a");
     if (f == NULL)
         return;
     fprintf(f, "%s\n", message);
     fclose(f);
 }
 
-// Sender thread: reads a line typed by the user (e.g. "say$ Hello")
-// and sends the full request string to the server.
+// Reads what the user types and sends it to the server as-is
 void *sender_thread(void *arg)
 {
     ClientContext *ctx = arg;
@@ -21,33 +20,30 @@ void *sender_thread(void *arg)
     while (1)
     {
         printf("> ");
-        fflush(stdout);     // make "> " show up before we wait for input
+        fflush(stdout);     // otherwise "> " doesn't show until later
 
-        // fgets reads one line of typing (like getline in C++).
-        // It returns NULL if input ends (e.g. Ctrl+D)
+        // NULL means input ended (Ctrl+D)
         if (fgets(line, BUFFER_SIZE, stdin) == NULL)
             break;
 
-        // fgets keeps the Enter key ('\n') at the end - remove it
+        // get rid of the '\n' from pressing Enter
         int len = strlen(line);
         if (len > 0 && line[len - 1] == '\n')
             line[len - 1] = '\0';
 
-        // Ignore empty lines
         if (strlen(line) == 0)
             continue;
 
-        // Send the text plus its '\0' end marker.
-        // (After disconn$ we keep going: the listener ends the
-        // program once the server's goodbye arrives.)
+        // +1 to send the '\0' too.
+        // We don't stop on disconn$ here - the listener exits once the
+        // server replies with bye.
         udp_socket_write(ctx->sd, &ctx->server_addr, line, strlen(line) + 1);
     }
 
     return NULL;
 }
 
-// Listener thread: waits for incoming messages from the server
-// and appends them to the chat file.
+// Waits for messages from the server and writes them to the chat file
 void *listener_thread(void *arg)
 {
     ClientContext *ctx = arg;
@@ -61,8 +57,7 @@ void *listener_thread(void *arg)
             continue;
         message[rc] = '\0';
 
-        // The server is checking we're still here: answer automatically,
-        // and don't show it in the chat
+        // Server checking if we're alive - reply quietly, don't show it
         if (strcmp(message, "ping$") == 0)
         {
             char answer[] = "ret-ping$";
@@ -72,7 +67,7 @@ void *listener_thread(void *arg)
 
         show_message(ctx->log_file, message);
 
-        // The server said goodbye (or removed us): end the whole program
+        // We've been disconnected / kicked / timed out, so quit
         if (strcmp(message, DISCONNECT_MSG) == 0 || strcmp(message, KICKED_MSG) == 0 ||
             strcmp(message, INACTIVE_MSG) == 0)
         {
@@ -86,7 +81,8 @@ void *listener_thread(void *arg)
 
 int main(int argc, char *argv[])
 {
-    // The admin client runs as: ./chat_client 6666
+    // Optional port, e.g. ./chat_client 6666 for the admin.
+    // 0 lets the OS pick any free port.
     int port = 0;
     if (argc > 1)
         port = atoi(argv[1]);
@@ -96,16 +92,16 @@ int main(int argc, char *argv[])
     assert(ctx.sd > -1);
     set_socket_addr(&ctx.server_addr, SERVER_IP, SERVER_PORT);
 
-    // Ask the OS which port we actually got (useful when port was 0)
+    // Find out which port we actually got
     struct sockaddr_in my_addr;
     socklen_t len = sizeof(my_addr);
     getsockname(ctx.sd, (struct sockaddr *)&my_addr, &len);
     port = ntohs(my_addr.sin_port);
 
-    // Each client gets its own chat file, so clients don't mix up their chats
+    // Chat file is named after the port so each client has its own
     snprintf(ctx.log_file, FILE_NAME_LEN, "iChat_%d.txt", port);
 
-    // Start with an empty chat file ("w" wipes it)
+    // Clear out anything left from an old run
     FILE *f = fopen(ctx.log_file, "w");
     if (f != NULL)
         fclose(f);
@@ -118,8 +114,8 @@ int main(int argc, char *argv[])
     pthread_create(&sender, NULL, sender_thread, &ctx);
     pthread_create(&listener, NULL, listener_thread, &ctx);
 
-    // Wait until the user is done typing (disconn$ or Ctrl+D).
-    // When main returns, the whole program ends, listener thread included.
+    // Wait for the sender to finish (Ctrl+D). Returning from main
+    // ends the listener thread too.
     pthread_join(sender, NULL);
 
     close(ctx.sd);
