@@ -14,6 +14,8 @@
 #define SERVER_IP "127.0.0.1"       // localhost while developing
 #define FILE_NAME_LEN 64
 #define DISCONNECT_MSG "Disconnected. Bye!"  // must match the server's reply
+#define KICKED_MSG "You have been removed from the chat"   // same
+#define INACTIVE_MSG "You have been removed for inactivity" // same
 
 // Everything the two client threads share.
 // Both threads only read these after main sets them up,

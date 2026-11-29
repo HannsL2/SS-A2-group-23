@@ -61,12 +61,20 @@ void *listener_thread(void *arg)
             continue;
         message[rc] = '\0';
 
-        // TODO (step 7): if message is "ping$", reply with "ret-ping$"
+        // The server is checking we're still here: answer automatically,
+        // and don't show it in the chat
+        if (strcmp(message, "ping$") == 0)
+        {
+            char answer[] = "ret-ping$";
+            udp_socket_write(ctx->sd, &ctx->server_addr, answer, sizeof(answer));
+            continue;
+        }
 
         show_message(ctx->log_file, message);
 
-        // The server said goodbye: end the whole program
-        if (strcmp(message, DISCONNECT_MSG) == 0)
+        // The server said goodbye (or removed us): end the whole program
+        if (strcmp(message, DISCONNECT_MSG) == 0 || strcmp(message, KICKED_MSG) == 0 ||
+            strcmp(message, INACTIVE_MSG) == 0)
         {
             printf("\nDisconnected from the server.\n");
             exit(0);
