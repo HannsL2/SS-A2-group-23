@@ -24,7 +24,8 @@
 #define MAX_ROOMS 20
 #define DEFAULT_ROOM "lobby"        // where everyone lands after conn$
 #define STATE_DIR "state"           // saved user files go here
-#define FILE_PATH_LEN (BUFFER_SIZE + 32)    // fits "state/<name>.messages" even for a full-length name
+// fits "state/<name>.messages" even for a full-length name
+#define FILE_PATH_LEN (BUFFER_SIZE + 32)
 #define INACTIVITY_LIMIT_SEC 300    // 5 min, or pass a number: ./chat_server 15
 #define PING_TIMEOUT_SEC 5          // how long to wait for ret-ping$
 #define MAX_CLIENTS 100             // also the heap size
@@ -35,6 +36,7 @@
 #define DISCONNECT_MSG "Disconnected. Bye!"
 #define KICKED_MSG "You have been removed from the chat"
 #define NOT_CONNECTED_MSG "Please connect first: conn$ your_name"
+#define EMPTY_MSG "Message can't be empty"
 
 // The part before the '$'
 enum RequestType

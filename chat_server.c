@@ -515,7 +515,8 @@ void remove_inactive_client(int sd, struct sockaddr_in *address)
         printf("%s removed for inactivity\n", client->name);
 
         char notice[MESSAGE_SIZE];
-        snprintf(notice, MESSAGE_SIZE, "%s has been removed from the chat (inactive)", client->name);
+        snprintf(notice, MESSAGE_SIZE, "%s has been removed from the chat (inactive)",
+                 client->name);
         remove_client(client);
 
         ClientNode *current = client_list_head;
@@ -670,7 +671,8 @@ void *handle_conn(void *arg)
     }
     else if (find_client_by_name(args->content) != NULL)
     {
-        snprintf(reply, MESSAGE_SIZE, "The name %s is already taken, try another one", args->content);
+        snprintf(reply, MESSAGE_SIZE, "The name %s is already taken, try another one",
+                 args->content);
     }
     else if (client_count == MAX_CLIENTS)
     {
@@ -701,13 +703,15 @@ void *handle_conn(void *arg)
         {
             printf("%s reconnected (port %d)\n", node->name, ntohs(node->address.sin_port));
             snprintf(reply, MESSAGE_SIZE,
-                     "Welcome back %s, you have successfully connected to the chat\nYou are in room %s",
+                     "Welcome back %s, you have successfully connected to the chat\n"
+                     "You are in room %s",
                      node->name, node->room);
         }
         else
         {
             printf("%s connected (port %d)\n", node->name, ntohs(node->address.sin_port));
-            snprintf(reply, MESSAGE_SIZE, "Hi %s, you have successfully connected to the chat", node->name);
+            snprintf(reply, MESSAGE_SIZE, "Hi %s, you have successfully connected to the chat",
+                     node->name);
         }
         connected = true;
     }
@@ -746,6 +750,10 @@ void *handle_say(void *arg)
     if (sender == NULL)
     {
         send_to_client(args->sd, &args->client_address, NOT_CONNECTED_MSG);
+    }
+    else if (strlen(args->content) == 0)
+    {
+        send_to_client(args->sd, &args->client_address, EMPTY_MSG);
     }
     else
     {
@@ -799,12 +807,22 @@ void *handle_sayto(void *arg)
     {
         strcpy(reply, NOT_CONNECTED_MSG);
     }
+    else if (strlen(message) == 0)
+    {
+        strcpy(reply, EMPTY_MSG);
+    }
+    else if (!valid_name(recipient_name))
+    {
+        // not a real name (e.g. "../x"), so never use it as a file name
+        snprintf(reply, MESSAGE_SIZE, "No user named %s", recipient_name);
+    }
     else if (recipient == NULL && user_known(recipient_name))
     {
         // Offline but we know them - save it, they'll see it when they're back
         snprintf(private_message, MESSAGE_SIZE, "%s: %s", sender->name, message);
         save_private_message(recipient_name, private_message);
-        snprintf(reply, MESSAGE_SIZE, "%s is offline, they will get your message when they are back",
+        snprintf(reply, MESSAGE_SIZE,
+                 "%s is offline, they will get your message when they are back",
                  recipient_name);
     }
     else if (recipient == NULL)
@@ -853,6 +871,10 @@ void *handle_mute(void *arg)
         // Online users and offline users we have saved state for can both
         // be muted. valid_name first, so a too-long name can't overflow muted[]
         snprintf(reply, MESSAGE_SIZE, "No user named %s", args->content);
+    }
+    else if (strcmp(client->name, args->content) == 0)
+    {
+        strcpy(reply, "You can't mute yourself");
     }
     else if (is_muted(client, args->content))
     {
@@ -932,14 +954,16 @@ void *handle_rename(void *arg)
     }
     else if (!valid_name(args->content))
     {
-        snprintf(reply, MESSAGE_SIZE, "Name can only use letters, numbers and _ (up to %d characters)",
+        snprintf(reply, MESSAGE_SIZE,
+                 "Name can only use letters, numbers and _ (up to %d characters)",
                  MAX_NAME_LEN - 1);
     }
     else if (find_client_by_name(args->content) != NULL || user_known(args->content))
     {
         // Offline users' names count as taken too, otherwise you could
         // rename to Bob and get all of Bob's saved stuff
-        snprintf(reply, MESSAGE_SIZE, "The name %s is already taken, try another one", args->content);
+        snprintf(reply, MESSAGE_SIZE, "The name %s is already taken, try another one",
+                 args->content);
     }
     else
     {
@@ -1012,6 +1036,10 @@ void *handle_kick(void *arg)
     {
         snprintf(reply, MESSAGE_SIZE, "No user named %s", args->content);
     }
+    else if (same_address(&target->address, &args->client_address))
+    {
+        strcpy(reply, "You can't kick yourself");
+    }
     else
     {
         // Tell them before remove_client frees their address
@@ -1055,7 +1083,8 @@ void *handle_join(void *arg)
     }
     else if (!valid_name(args->content))
     {
-        snprintf(reply, MESSAGE_SIZE, "Room name can only use letters, numbers and _ (up to %d characters)",
+        snprintf(reply, MESSAGE_SIZE,
+                 "Room name can only use letters, numbers and _ (up to %d characters)",
                  MAX_NAME_LEN - 1);
     }
     else if (strcmp(client->room, args->content) == 0)

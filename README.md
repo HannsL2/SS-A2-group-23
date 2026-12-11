@@ -11,8 +11,7 @@
 - [7. Synchronisation](#7-synchronisation)
 - [8. Chat rooms](#8-chat-rooms)
 - [9. Reconnection with saved state](#9-reconnection-with-saved-state)
-- [10. Testing](#10-testing)
-- [11. Limitations](#11-limitations)
+- [10. Limitations](#10-limitations)
 
 ## 1. Introduction
 
@@ -99,12 +98,12 @@ The part before the first `$` is the request type and the part after it is the c
 | Request | Effect |
 |---|---|
 | `conn$ name` | Connect. Names are 1–63 characters: letters, digits and `_` only. |
-| `say$ msg` | Send to everyone in your room (including yourself). |
-| `sayto$ name msg` | Private message. If the user is offline, it is saved for them. |
-| `mute$ name` / `unmute$ name` | Hide or show messages from that user (online or offline). No reply. |
+| `say$ msg` | Send to everyone in your room (including yourself). Empty messages are refused. |
+| `sayto$ name msg` | Private message. If the user is offline, it is saved for them. Empty messages are refused. |
+| `mute$ name` / `unmute$ name` | Hide or show messages from that user (online or offline). No reply if it works. You can't mute yourself. |
 | `rename$ new_name` | Change your name. Names of online and offline users are taken. |
 | `disconn$` | Disconnect. The client exits. |
-| `kick$ name` | Admin only (port 6666). The user is told, removed, and everyone else is notified. |
+| `kick$ name` | Admin only (port 6666). The user is told, removed, and everyone else is notified. The admin can't kick themselves. |
 | `join$ room` | Move to a room, creating it if needed (extension, see [section 8](#8-chat-rooms)). |
 | `rooms$` | List the rooms that have people in them, and who is in each (extension). |
 
@@ -222,15 +221,12 @@ Messages from muted users are filtered out when they're replayed, so muting some
 
 These take `state_lock` themselves.
 
-## 10. Testing
-
-We tested by running the server with several clients and checking every request, the history, the inactivity ping (including several clients going idle at once) and both extensions. We also ran these tests against a server built with ThreadSanitizer (`gcc -fsanitize=thread`), which reported no data races.
-
-## 11. Limitations
+## 10. Limitations
 
 - **No authentication:** anyone can connect as an existing name and get that user's saved state. Anyone who can bind port 6666 is the admin.
 - **UDP is unreliable:** a lost `ping$` or `ret-ping$` removes an active client, and chat messages can be lost.
 - **Fixed limits:** 100 clients, 20 rooms, 20 mutes per client, 63-character names.
 - **State is saved on leave:** if the server crashes, mute and room changes from that session are lost (private messages are saved straight away).
 - **Old messages keep the old name:** saved private messages keep the sender's name from when they were sent.
+- **One thread per request:** the server starts a new thread for every packet, with no upper limit, so a flood of requests means a flood of threads.
 - **Empty rooms are never deleted.**
