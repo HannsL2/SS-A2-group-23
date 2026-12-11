@@ -1,8 +1,31 @@
-# SS-A2-group-23
+# Multithreaded UDP Chat Server and Client
 
-Multithreaded chat server and client in C, communicating over UDP.
+## Table of Contents
 
-## Build and run
+- [1. Introduction](#1-introduction)
+- [2. Build and run](#2-build-and-run)
+- [3. Requests](#3-requests)
+- [4. Client](#4-client)
+- [5. Server](#5-server)
+- [6. Message history](#6-message-history)
+- [7. Removing inactive clients](#7-removing-inactive-clients)
+- [8. Synchronisation](#8-synchronisation)
+- [9. Extensions](#9-extensions)
+- [10. Testing](#10-testing)
+- [11. Limitations](#11-limitations)
+
+## 1. Introduction
+
+This project is a multithreaded chat server and client written in C, communicating over UDP, developed for Software Systems Assignment 2. It implements every core request, the message history and the inactivity check from the brief, plus two extensions: chat rooms and reconnection with saved state.
+
+| File | Contents |
+|---|---|
+| `chat_server.c` / `.h` | Server: data structures, locks, request handlers, threads |
+| `chat_client.c` / `.h` | Client: sender and listener threads |
+| `udp.h` | Provided UDP wrappers (`udp_socket_open`, `udp_socket_read`, `udp_socket_write`, `set_socket_addr`) |
+| `Makefile` | Builds both programs with `-pthread` |
+
+## 2. Build and run
 
 ```
 make                      # builds chat_server and chat_client
@@ -26,7 +49,9 @@ For testing inactivity, pass the timeout in seconds to the server (the default i
 ./chat_server 15
 ```
 
-## Requests
+## 3. Requests
+
+The part before the first `$` is the request type and the part after it is the content.
 
 | Request | Effect |
 |---|---|
@@ -37,55 +62,41 @@ For testing inactivity, pass the timeout in seconds to the server (the default i
 | `rename$ new_name` | Change your name. Names of online and offline users are taken. |
 | `disconn$` | Disconnect. The client exits. |
 | `kick$ name` | Admin only (port 6666). The user is told, removed, and everyone else is notified. |
-| `join$ room` | Move to a room, creating it if needed. |
-| `rooms$` | List the rooms that have people in them, with who is in each. |
+| `join$ room` | Move to a room, creating it if needed (extension). |
+| `rooms$` | List the rooms that have people in them, with who is in each (extension). |
 
-## Core features
+## 4. Client
 
-- **Client**: a sender thread reads input and a listener thread receives messages. `ping$` is answered automatically and not shown. The client exits when it is disconnected, kicked or removed for inactivity.
-- **Server**: a listener thread receives every packet and starts a detached request-servicing thread for it, with one handler function per request type.
-- **Client list**: a linked list of clients holding name, address (IP and port), mute list and room. It is protected by a `pthread_rwlock`. `say$`, `sayto$` and `rooms$` take the read lock. Requests that change a client (connect, disconnect, mute, unmute, rename, kick, join) take the write lock.
-- **History**: each room keeps its last 15 broadcasts in a circular buffer protected by a mutex. A client sees the history when connecting and when joining a room, without messages from anyone they have muted.
-- **Inactivity**: a min-heap of `(last_active, address)` entries, protected by a mutex, keeps the least recently active client at the top. Every request updates the sender's timestamp. Once a second, a monitor thread starts at the top of the heap and walks down only while entries are overdue (a parent is never newer than its children), so every idle client is handled in the same pass. After the timeout it sends `ping$`, and if no `ret-ping$` arrives within 5 seconds the client is removed and everyone is notified.
+### 4.1 Overview
 
-## Extensions
+The client binds to any free UDP port (or the port given on the command line) and runs two threads:
 
-### Chat rooms
+- **Sender thread** reads what the user types and sends it to the server as-is.
+- **Listener thread** receives messages from the server and appends them to the chat file. `ping$` is answered with `ret-ping$` automatically and not shown.
 
-Everyone starts in `lobby`. Each client stores its room name, so broadcasts and history are per room. Other members are told when someone joins or leaves a room. Up to 20 rooms can exist.
+The client exits when it is disconnected, kicked or removed for inactivity.
 
-### Reconnection with state
+### 4.2 Functions
 
-State is kept in text files in `state/`:
-
-- `<name>.settings` holds the user's room and mute list. It is written whenever the user leaves, whether by disconnecting, being kicked or being removed for inactivity.
-- `<name>.messages` holds every private message sent to the user, including ones sent while they were offline.
-
-When a known name connects, the room and mutes are restored and the private message history is replayed. Messages from muted users are filtered out at replay time, so muting someone later also hides their older messages. Renaming moves the files to the new name.
-
-Names are limited to letters, digits and `_` because they are used as file names, which stops input like `../x` escaping the folder.
-
-## Synchronisation
-
-| Lock | Type | Protects |
-|---|---|---|
-| `client_list_lock` | rwlock | client list, client count |
-| `rooms_lock` | mutex | rooms and their history |
-| `heap_lock` | mutex | activity heap |
-| `state_lock` | mutex | files in `state/` |
-
-To avoid deadlock, `client_list_lock` is always taken first, and no thread requests it while holding another lock. For this reason the monitor thread copies the inactive client's address, releases `heap_lock`, and only then removes the client.
-
-## Code overview
-
-| File | Contents |
+| Function | Purpose |
 |---|---|
-| `chat_server.c` / `.h` | Server: data structures, locks, request handlers, threads |
-| `chat_client.c` / `.h` | Client: sender and listener threads |
-| `udp.h` | Provided UDP wrappers (`udp_socket_open`, `udp_socket_read`, `udp_socket_write`, `set_socket_addr`) |
-| `Makefile` | Builds both programs with `-pthread` |
+| `main` | Binds to the port given on the command line or to any free port, finds the actual port with `getsockname`, creates an empty `iChat_<port>.txt`, starts both threads, and waits for the sender to finish. |
+| `sender_thread` | Reads lines with `fgets`, strips the newline, and sends non-empty lines to the server. |
+| `listener_thread` | Answers `ping$` with `ret-ping$` without showing it, writes every other message to the chat file, and exits when it receives the disconnect, kick or inactivity message. |
+| `show_message` | Appends one line to the chat file. |
 
-### Life of a request
+## 5. Server
+
+### 5.1 Overview
+
+The server binds to UDP port 12000 and runs two long-lived threads:
+
+- **Listener thread** receives every packet and starts a detached request-servicing thread for it, with one handler function per request type.
+- **Monitor thread** checks for inactive clients once a second (see [section 7](#7-removing-inactive-clients)).
+
+Connected clients are kept in a linked list. Each node holds the client's name, address (IP and port), mute list and room. The list is protected by a `pthread_rwlock`.
+
+### 5.2 Life of a request
 
 1. The client's sender thread sends the typed line, for example `say$ hi`, as-is.
 2. The server's `listener_thread` receives it and copies it into a newly allocated `RequestArgs` (socket, sender address, content).
@@ -93,21 +104,25 @@ To avoid deadlock, `client_list_lock` is always taken first, and no thread reque
 4. `heap_touch` marks the sender as active. A `ret-ping$` stops here.
 5. A detached thread is started on the matching `handle_*` function. The handler takes the lock it needs, does the work, replies, and frees its `RequestArgs`.
 
-### Server functions
+### 5.3 Request handlers
 
-**Parsing and helpers**
+Each handler runs in its own thread. Handlers that only read the list take the read lock, and handlers that change a client take the write lock.
 
-| Function | Purpose |
-|---|---|
-| `parse_request` | Splits `type$ content`, strips leading spaces from the content, and returns a `RequestType`. |
-| `valid_name` | Checks a user or room name: 1–63 characters, letters, digits and `_` only. |
-| `same_address` | Compares two addresses by IP and port. Clients are identified by address, since names can change. |
-| `is_muted` | Checks whether a client has muted a given name. |
-| `send_to_client` | Sends one message, including its `'\0'`. All server output goes through this function. |
-| `append` | Length-checked `strcat` into a `BUFFER_SIZE` buffer. `handle_rooms` uses it to build its reply. |
-| `get_sender` | Copies the name before the `:` in a message such as `Bob: hi`. Used to skip muted senders in history and private messages. |
+| Handler | Lock | Notes |
+|---|:---:|---|
+| `handle_conn` | write | Validates the name, creates the node, and loads any saved state. After unlocking it re-takes a read lock and looks the client up again before sending history and private messages (both need the mute list), because the client may have left in between. |
+| `handle_say` | read | Formats `name: msg`, adds it to the room history, and sends it to everyone in the room who hasn't muted the sender. |
+| `handle_sayto` | read | Delivers the message and saves it, or only saves it if the recipient is offline but known. It does nothing if the recipient has muted the sender. The sender gets an `[to name]` echo. |
+| `handle_mute` / `handle_unmute` | write | Add the name to, or remove it from, the client's fixed-size mute array. Mute accepts online users and offline users with saved state. Unmute moves the last entry into the freed slot. |
+| `handle_rename` | write | Changes the name, moves the user's state files, and updates other clients' mute lists so existing mutes still apply. |
+| `handle_disconn` | write | Removes the client. It always replies `Disconnected. Bye!` so the client exits. |
+| `handle_kick` | write | Only works from port 6666. Notifies the target, removes them, and tells everyone. |
+| `handle_join` | write | Announces the arrival to the new room, changes the client's room, announces the departure to the old room, then (under a read lock) sends the new room's history. This order means the client doesn't receive its own notices. |
+| `handle_rooms` | read | Lists each occupied room once along with its members. It skips a room if an earlier client in the list is already in it. |
 
-**Client list.** These functions do not lock, so the caller must hold `client_list_lock`.
+### 5.4 Client list
+
+These functions do not lock, so the caller must hold `client_list_lock`.
 
 | Function | Purpose |
 |---|---|
@@ -116,7 +131,29 @@ To avoid deadlock, `client_list_lock` is always taken first, and no thread reque
 | `remove_client` | Unlinks the node, saves the user's state, removes them from the heap, and frees the node. Every way of leaving (disconnect, kick, inactivity) goes through this one function. |
 | `send_to_room` | Sends a message to every client in a given room. |
 
-**Rooms and history.** These functions lock `rooms_lock` themselves.
+### 5.5 Parsing and helpers
+
+| Function | Purpose |
+|---|---|
+| `parse_request` | Splits `type$ content`, strips leading spaces from the content, and returns a `RequestType`. |
+| `valid_name` | Checks a user or room name: 1–63 characters, letters, digits and `_` only. |
+| `same_address` | Compares two addresses by IP and port. Clients are identified by address, since names can change. |
+| `is_muted` | Checks whether a client has muted a given name. |
+| `send_to_client` | Sends one message, including its `'\0'`. All server output goes through this function. |
+| `append` | Length-checked `strcat` into a `MESSAGE_SIZE` buffer. `handle_rooms` uses it to build its reply. |
+| `get_sender` | Copies the name before the `:` in a message such as `Bob: hi`. Used to skip muted senders in history and private messages. |
+
+Incoming requests use `BUFFER_SIZE` (1024 bytes). Outgoing messages use `MESSAGE_SIZE` (`BUFFER_SIZE + 128`), because they add a name and some text of our own to the request's content.
+
+## 6. Message history
+
+### 6.1 Overview
+
+Each room keeps its last 15 broadcasts in a circular buffer protected by `rooms_lock`. A client sees the history when connecting and when joining a room, without messages from anyone they have muted.
+
+### 6.2 Implementation
+
+These functions lock `rooms_lock` themselves.
 
 | Function | Purpose |
 |---|---|
@@ -125,7 +162,17 @@ To avoid deadlock, `client_list_lock` is always taken first, and no thread reque
 | `add_to_history` | Writes a message into the room's circular buffer at `history_next`, then advances it modulo 15. Once the buffer is full, this overwrites the oldest message. |
 | `send_history` | Sends the client's room buffer oldest-first, skipping senders they have muted. The oldest message is in slot 0 until the buffer is full, and in slot `history_next` after that. The caller also holds `client_list_lock`, since it reads the mute list. |
 
-**Activity heap.** `heap_insert`, `heap_remove` and `heap_touch` lock `heap_lock`. The other heap functions expect the caller to hold it.
+## 7. Removing inactive clients
+
+### 7.1 Overview
+
+A min-heap of `(last_active, address)` entries, protected by `heap_lock`, keeps the least recently active client at the top. Every request updates the sender's timestamp.
+
+Once a second, the monitor thread starts at the top of the heap and walks down only while entries are overdue. A parent is never newer than its children, so every idle client is found in the same pass without visiting the rest of the heap. After the timeout it sends `ping$`, and if no `ret-ping$` arrives within 5 seconds the client is removed and everyone is notified.
+
+### 7.2 Implementation
+
+`heap_insert`, `heap_remove` and `heap_touch` lock `heap_lock`. The other heap functions expect the caller to hold it.
 
 | Function | Purpose |
 |---|---|
@@ -138,7 +185,37 @@ To avoid deadlock, `client_list_lock` is always taken first, and no thread reque
 | `monitor_thread` | Every second, calls `check_inactive` from the top of the heap, releases `heap_lock`, then removes every flagged client. |
 | `remove_inactive_client` | Takes the write lock, notifies the client, removes them and tells everyone. It is called after `heap_lock` is released. |
 
-**Saved state.** These functions lock `state_lock` themselves.
+## 8. Synchronisation
+
+| Lock | Type | Protects |
+|---|---|---|
+| `client_list_lock` | rwlock | client list, client count |
+| `rooms_lock` | mutex | rooms and their history |
+| `heap_lock` | mutex | activity heap |
+| `state_lock` | mutex | files in `state/` |
+
+`say$`, `sayto$` and `rooms$` take the read lock on `client_list_lock`. Requests that change a client (connect, disconnect, mute, unmute, rename, kick, join) take the write lock.
+
+To avoid deadlock, `client_list_lock` is always taken first, and no thread requests it while holding another lock. For this reason the monitor thread copies the inactive clients' addresses, releases `heap_lock`, and only then removes them.
+
+## 9. Extensions
+
+### 9.1 Chat rooms
+
+Everyone starts in `lobby`. Each client stores its room name, so broadcasts and history are per room. Other members are told when someone joins or leaves a room. Up to 20 rooms can exist.
+
+### 9.2 Reconnection with saved state
+
+State is kept in text files in `state/`:
+
+- `<name>.settings` holds the user's room and mute list. It is written whenever the user leaves, whether by disconnecting, being kicked or being removed for inactivity.
+- `<name>.messages` holds every private message sent to the user, including ones sent while they were offline.
+
+When a known name connects, the room and mutes are restored and the private message history is replayed. Messages from muted users are filtered out at replay time, so muting someone later also hides their older messages. Renaming moves the files to the new name.
+
+Names are limited to letters, digits and `_` because they are used as file names, which stops input like `../x` escaping the folder.
+
+These functions lock `state_lock` themselves.
 
 | Function | Purpose |
 |---|---|
@@ -149,38 +226,15 @@ To avoid deadlock, `client_list_lock` is always taken first, and no thread reque
 | `send_private_messages` | Replays the messages file, skipping lines whose sender (found with `get_sender`) is muted. |
 | `rename_state` | Renames both files when the user renames. |
 
-**Request handlers.** Each one runs in its own thread.
-
-| Handler | Lock | Notes |
-|---|---|---|
-| `handle_conn` | write | Validates the name, creates the node, and loads any saved state. After unlocking it re-takes a read lock and looks the client up again before sending history and private messages (both need the mute list), because the client may have left in between. |
-| `handle_say` | read | Formats `name: msg`, adds it to the room history, and sends it to everyone in the room who hasn't muted the sender. |
-| `handle_sayto` | read | Delivers the message and saves it, or only saves it if the recipient is offline but known. It does nothing if the recipient has muted the sender. The sender gets an `[to name]` echo. |
-| `handle_mute` / `handle_unmute` | write | Add the name to, or remove it from, the client's fixed-size mute array. Mute accepts online users and offline users with saved state. Unmute moves the last entry into the freed slot. |
-| `handle_rename` | write | Changes the name, moves the user's state files, and updates other clients' mute lists so existing mutes still apply. |
-| `handle_disconn` | write | Removes the client. It always replies `Disconnected. Bye!` so the client exits. |
-| `handle_kick` | write | Only works from port 6666. Notifies the target, removes them, and tells everyone. |
-| `handle_join` | write | Announces the arrival to the new room, changes the client's room, announces the departure to the old room, then (under a read lock) sends the new room's history. This order means the client doesn't receive its own notices. |
-| `handle_rooms` | read | Lists each occupied room once along with its members. It skips a room if an earlier client in the list is already in it. |
-
-### Client functions
-
-| Function | Purpose |
-|---|---|
-| `main` | Binds to the port given on the command line or to any free port, finds the actual port with `getsockname`, creates an empty `iChat_<port>.txt`, starts both threads, and waits for the sender to finish. |
-| `sender_thread` | Reads lines with `fgets`, strips the newline, and sends non-empty lines to the server. |
-| `listener_thread` | Answers `ping$` with `ret-ping$` without showing it, writes every other message to the chat file, and exits when it receives the disconnect, kick or inactivity message. |
-| `show_message` | Appends one line to the chat file. |
-
-## Testing
+## 10. Testing
 
 We tested by running the server with several clients and checking every request, the history, the inactivity ping (including several clients going idle at once) and both extensions. We also ran these tests against a server built with ThreadSanitizer (`gcc -fsanitize=thread`), which reported no data races.
 
-## Limitations
+## 11. Limitations
 
 - **No authentication.** Anyone can connect as an existing name and receive that user's saved state. Anyone who can bind port 6666 is the admin.
 - **UDP is unreliable.** A lost `ping$` or `ret-ping$` removes an active client, and chat messages can be lost.
 - **Fixed limits:** 100 clients, 20 rooms, 20 mutes per client, 63-character names.
 - **State is saved on leave.** If the server crashes, changes to mutes and rooms made during the session are lost (private messages are saved immediately).
 - **Old messages keep the old name.** Saved private messages keep the sender's name from when they were sent.
-- Empty rooms are never deleted.
+- **Empty rooms are never deleted.**
