@@ -9,6 +9,8 @@
 #include "udp.h"
 
 // SERVER_PORT and BUFFER_SIZE are in udp.h
+// Biggest message the server sends us. Must match chat_server.h.
+#define MESSAGE_SIZE (BUFFER_SIZE + 128)
 #define SERVER_IP "127.0.0.1"       // localhost for now
 #define FILE_NAME_LEN 64
 

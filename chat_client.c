@@ -47,12 +47,12 @@ void *sender_thread(void *arg)
 void *listener_thread(void *arg)
 {
     ClientContext *ctx = arg;
-    char message[BUFFER_SIZE];
+    char message[MESSAGE_SIZE];
     struct sockaddr_in responder_addr;
 
     while (1)
     {
-        int rc = udp_socket_read(ctx->sd, &responder_addr, message, BUFFER_SIZE - 1);
+        int rc = udp_socket_read(ctx->sd, &responder_addr, message, MESSAGE_SIZE - 1);
         if (rc <= 0)
             continue;
         message[rc] = '\0';

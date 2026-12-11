@@ -13,6 +13,10 @@
 #include "udp.h"
 
 // SERVER_PORT and BUFFER_SIZE are in udp.h
+// Messages we send are a request's content (up to BUFFER_SIZE) plus a name
+// and some of our own text, so they get a bigger buffer.
+// Must match MESSAGE_SIZE in chat_client.h.
+#define MESSAGE_SIZE (BUFFER_SIZE + 128)
 #define MAX_NAME_LEN 64
 #define MAX_MUTED 20                // max people one client can mute
 #define ADMIN_PORT 6666             // kick$ only works from this port
@@ -20,7 +24,7 @@
 #define MAX_ROOMS 20
 #define DEFAULT_ROOM "lobby"        // where everyone lands after conn$
 #define STATE_DIR "state"           // saved user files go here
-#define FILE_PATH_LEN 128           // fits "state/<name>.messages"
+#define FILE_PATH_LEN (BUFFER_SIZE + 32)    // fits "state/<name>.messages" even for a full-length name
 #define INACTIVITY_LIMIT_SEC 300    // 5 min, or pass a number: ./chat_server 15
 #define PING_TIMEOUT_SEC 5          // how long to wait for ret-ping$
 #define MAX_CLIENTS 100             // also the heap size
@@ -64,7 +68,7 @@ typedef struct ClientNode
 typedef struct Room
 {
     char name[MAX_NAME_LEN];
-    char history[HISTORY_SIZE][BUFFER_SIZE];
+    char history[HISTORY_SIZE][MESSAGE_SIZE];
     int history_next;               // next slot to write to
     int history_count;              // how many slots are used (up to HISTORY_SIZE)
 } Room;
@@ -93,6 +97,7 @@ bool same_address(const struct sockaddr_in *a, const struct sockaddr_in *b);
 bool valid_name(const char name[]);
 bool is_muted(ClientNode *client, const char name[]);
 void append(char buffer[], const char text[]);
+void get_sender(const char message[], char sender[]);
 
 // LOCK ORDER (important, or we can deadlock):
 // always take client_list_lock first. Never ask for client_list_lock
@@ -101,12 +106,13 @@ void append(char buffer[], const char text[]);
 // Rooms + history. These take rooms_lock themselves.
 bool open_room(const char name[]);
 void add_to_history(const char room[], const char message[]);
-void send_history(int sd, struct sockaddr_in *address, const char room[]);
+void send_history(int sd, ClientNode *client);   // hold client_list_lock too (reads mutes)
 
 // Activity heap. These take heap_lock themselves.
 void heap_insert(const struct sockaddr_in *address);
 void heap_remove(const struct sockaddr_in *address);
 void heap_touch(const struct sockaddr_in *address);
+void check_inactive(int sd, int i, time_t now, struct sockaddr_in to_remove[], int *remove_count);
 void *monitor_thread(void *arg);
 void remove_inactive_client(int sd, struct sockaddr_in *address);
 void send_to_client(int sd, struct sockaddr_in *address, char message[]);
