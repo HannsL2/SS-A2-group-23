@@ -55,16 +55,16 @@ To test inactivity without waiting 5 minutes, give the server a timeout in secon
 
 ### 3.1 Features
 
-| Section | What it does | Status |
-|---|---|---|
-| 1 · Client-server communication | Server on port 12000, clients on any free port | Done |
-| 2 · Client | Sender and listener threads, two-terminal interface | Done |
-| 2 · Server | Listener thread, one thread per request, linked list with a reader-writer lock | Done |
-| 2 · Requests | `conn$`, `say$`, `sayto$`, `mute$`, `unmute$`, `rename$`, `disconn$`, `kick$` | Done |
-| 3 · History at connection | Last 15 broadcasts in a circular buffer | Done |
-| 4 · Remove inactive clients | Min-heap of activity times, `ping$` / `ret-ping$` | Done |
-| 5 · Chat rooms | `join$` and `rooms$`, per-room broadcasts and history | Done (extension) |
-| 5 · Reconnection with saved state | Rooms, mutes and private messages kept in files | Done (extension) |
+| Section | What it does |
+|---|---|
+| 1 · Client-server communication | Server on port 12000, clients on any free port |
+| 2 · Client | Sender and listener threads, two-terminal interface |
+| 2 · Server | Listener thread, one thread per request, linked list with a reader-writer lock |
+| 2 · Requests | `conn$`, `say$`, `sayto$`, `mute$`, `unmute$`, `rename$`, `disconn$`, `kick$` |
+| 3 · History at connection | Last 15 broadcasts in a circular buffer |
+| 4 · Remove inactive clients | Min-heap of activity times, `ping$` / `ret-ping$` |
+| 5 · Chat rooms (extension) | `join$` and `rooms$`, per-room broadcasts and history |
+| 5 · Reconnection with saved state (extension) | Rooms, mutes and private messages kept in files |
 
 ### 3.2 Main functions
 
